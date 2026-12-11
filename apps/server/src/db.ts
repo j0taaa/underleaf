@@ -6,6 +6,8 @@ export type ProjectRow = {
   id: string;
   ownerId: string;
   name: string;
+  kind: ProjectKind;
+  engine: ProjectEngine;
   rootFilePath: string | null;
   compileEngine: CompileEngine;
   autoCompile: boolean;
@@ -13,6 +15,8 @@ export type ProjectRow = {
   updatedAt: string;
 };
 
+export type ProjectKind = "document" | "presentation";
+export type ProjectEngine = "latex" | "react";
 export type CompileEngine = "pdflatex" | "xelatex" | "lualatex";
 
 export type FileRow = {
@@ -125,6 +129,8 @@ export function createDb(databaseUrl: string, options: CreateDbOptions = {}) {
       id TEXT PRIMARY KEY,
       owner_id TEXT NOT NULL REFERENCES users(id),
       name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'document',
+      engine TEXT NOT NULL DEFAULT 'latex',
       root_file_path TEXT,
       compile_engine TEXT NOT NULL DEFAULT 'pdflatex',
       auto_compile INTEGER NOT NULL DEFAULT 0,
@@ -185,6 +191,8 @@ export function createDb(databaseUrl: string, options: CreateDbOptions = {}) {
   ensureColumn(db, "users", "image", "TEXT");
   ensureColumn(db, "users", "updated_at", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "compile_jobs", "diagnostics", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "projects", "kind", "TEXT NOT NULL DEFAULT 'document'");
+  ensureColumn(db, "projects", "engine", "TEXT NOT NULL DEFAULT 'latex'");
   ensureColumn(db, "projects", "root_file_path", "TEXT");
   ensureColumn(db, "projects", "compile_engine", "TEXT NOT NULL DEFAULT 'pdflatex'");
   ensureColumn(db, "projects", "auto_compile", "INTEGER NOT NULL DEFAULT 0");
@@ -194,20 +202,22 @@ export function createDb(databaseUrl: string, options: CreateDbOptions = {}) {
   return {
     close: () => db.close(),
     listProjects(ownerId: string): ProjectRow[] {
-      const rows = db.prepare("SELECT id, owner_id as ownerId, name, root_file_path as rootFilePath, compile_engine as compileEngine, auto_compile as autoCompile, created_at as createdAt, updated_at as updatedAt FROM projects WHERE owner_id = ? ORDER BY updated_at DESC").all(ownerId) as ProjectSelectRow[];
+      const rows = db.prepare("SELECT id, owner_id as ownerId, name, kind, engine, root_file_path as rootFilePath, compile_engine as compileEngine, auto_compile as autoCompile, created_at as createdAt, updated_at as updatedAt FROM projects WHERE owner_id = ? ORDER BY updated_at DESC").all(ownerId) as ProjectSelectRow[];
       return rows.map(hydrateProject);
     },
     getProject(id: string, ownerId?: string): ProjectRow | undefined {
       const row = ownerId
-        ? db.prepare("SELECT id, owner_id as ownerId, name, root_file_path as rootFilePath, compile_engine as compileEngine, auto_compile as autoCompile, created_at as createdAt, updated_at as updatedAt FROM projects WHERE id = ? AND owner_id = ?").get(id, ownerId) as ProjectSelectRow | undefined
-        : db.prepare("SELECT id, owner_id as ownerId, name, root_file_path as rootFilePath, compile_engine as compileEngine, auto_compile as autoCompile, created_at as createdAt, updated_at as updatedAt FROM projects WHERE id = ?").get(id) as ProjectSelectRow | undefined;
+        ? db.prepare("SELECT id, owner_id as ownerId, name, kind, engine, root_file_path as rootFilePath, compile_engine as compileEngine, auto_compile as autoCompile, created_at as createdAt, updated_at as updatedAt FROM projects WHERE id = ? AND owner_id = ?").get(id, ownerId) as ProjectSelectRow | undefined
+        : db.prepare("SELECT id, owner_id as ownerId, name, kind, engine, root_file_path as rootFilePath, compile_engine as compileEngine, auto_compile as autoCompile, created_at as createdAt, updated_at as updatedAt FROM projects WHERE id = ?").get(id) as ProjectSelectRow | undefined;
       return row ? hydrateProject(row) : undefined;
     },
     createProject(project: ProjectRow): void {
-      db.prepare("INSERT INTO projects (id, owner_id, name, root_file_path, compile_engine, auto_compile, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+      db.prepare("INSERT INTO projects (id, owner_id, name, kind, engine, root_file_path, compile_engine, auto_compile, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
         project.id,
         project.ownerId,
         project.name,
+        project.kind,
+        project.engine,
         project.rootFilePath,
         project.compileEngine,
         project.autoCompile ? 1 : 0,
@@ -409,10 +419,15 @@ export function createDb(databaseUrl: string, options: CreateDbOptions = {}) {
   };
 }
 
-type ProjectSelectRow = Omit<ProjectRow, "autoCompile"> & { autoCompile: number };
+type ProjectSelectRow = Omit<ProjectRow, "autoCompile" | "engine" | "kind"> & { autoCompile: number; engine: string; kind: string };
 
 function hydrateProject(row: ProjectSelectRow): ProjectRow {
-  return { ...row, autoCompile: row.autoCompile === 1 };
+  return {
+    ...row,
+    kind: row.kind === "presentation" ? "presentation" : "document",
+    engine: row.engine === "react" ? "react" : "latex",
+    autoCompile: row.autoCompile === 1
+  };
 }
 
 function ensureColumn(db: Database.Database, table: string, column: string, definition: string): void {

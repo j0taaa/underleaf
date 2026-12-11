@@ -1,4 +1,4 @@
-import { Copy, Download, Trash2 } from "lucide-react";
+import { Copy, Download, FileText, Presentation, Trash2 } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import { api, type Project } from "../../api";
 import { Button } from "../ui/button";
@@ -38,10 +38,29 @@ export function ProjectList({
                 className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 href={api.projectDownloadUrl(project.id)}
                 download
-                title="Download project"
+                title="Download source archive"
               >
                 <Download className="h-4 w-4" />
               </a>
+              {project.engine === "latex" && project.kind === "document" ? (
+                <a
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  href={api.projectWordExportUrl(project.id)}
+                  download
+                  title="Export Word document"
+                >
+                  <FileText className="h-4 w-4" />
+                </a>
+              ) : project.engine === "latex" && project.kind === "presentation" ? (
+                <a
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  href={api.projectPowerPointExportUrl(project.id)}
+                  download
+                  title="Export PowerPoint presentation"
+                >
+                  <Presentation className="h-4 w-4" />
+                </a>
+              ) : null}
               <Button
                 variant="ghost"
                 size="icon"

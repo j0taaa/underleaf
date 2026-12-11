@@ -5,7 +5,7 @@ import { useEffect, useRef } from "react";
 import type { ProjectFile, ProjectFileWithContent, ProjectSymbols } from "../../api";
 import type { SaveState } from "../../types/editor";
 import { buildLatexCompletions, type LatexCompletion } from "../../lib/latexCompletions";
-import { isEditableTextFile } from "../../lib/fileTypes";
+import { editorLanguageForPath, isEditableTextFile } from "../../lib/fileTypes";
 import { registerLatexLanguage } from "../../lib/monacoLatex";
 import { cn } from "../../lib/utils";
 import { AssetPreviewPane } from "./AssetPreviewPane";
@@ -119,7 +119,7 @@ export function SourceEditorPane({
         ) : (
           <Editor
             height="100%"
-            language="latex"
+            language={editorLanguageForPath(activeFile?.path)}
             theme="underleaf-dark"
             value={content}
             beforeMount={registerLatexLanguage}

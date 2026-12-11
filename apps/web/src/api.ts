@@ -2,6 +2,8 @@ export type Project = {
   id: string;
   ownerId: string;
   name: string;
+  kind: ProjectKind;
+  engine: ProjectEngine;
   rootFilePath: string | null;
   compileEngine: CompileEngine;
   autoCompile: boolean;
@@ -9,6 +11,8 @@ export type Project = {
   updatedAt: string;
 };
 
+export type ProjectKind = "document" | "presentation";
+export type ProjectEngine = "latex" | "react";
 export type CompileEngine = "pdflatex" | "xelatex" | "lualatex";
 
 export type ProjectFile = {
@@ -98,6 +102,14 @@ export type PdfSourceLocation = {
   source: "synctex" | "text";
 };
 
+export type ReactSourceLocation = {
+  fileId: string;
+  path: string;
+  line: number;
+  column: number;
+  source: "react";
+};
+
 export type ProjectSnapshot = {
   id: string;
   projectId: string;
@@ -137,6 +149,9 @@ export const api = {
   pdfUrl(projectId: string, nonce: number) {
     return withAuthNonce(`${API_BASE}/api/projects/${projectId}/pdf`, nonce);
   },
+  reactPreviewUrl(projectId: string, nonce: number) {
+    return withAuthNonce(`${API_BASE}/api/projects/${projectId}/react-preview`, nonce);
+  },
   fileRawUrl(projectId: string, fileId: string) {
     return `${API_BASE}/api/projects/${projectId}/files/${fileId}/raw`;
   },
@@ -145,6 +160,12 @@ export const api = {
   },
   projectDownloadUrl(projectId: string) {
     return `${API_BASE}/api/projects/${projectId}/download`;
+  },
+  projectWordExportUrl(projectId: string) {
+    return `${API_BASE}/api/projects/${projectId}/export/docx`;
+  },
+  projectPowerPointExportUrl(projectId: string) {
+    return `${API_BASE}/api/projects/${projectId}/export/pptx`;
   },
   listProjects() {
     return request<Project[]>("/api/projects");
@@ -302,6 +323,12 @@ export const api = {
     return request<PdfSourceLocation | null>(`/api/projects/${projectId}/pdf/source`, {
       method: "POST",
       body: JSON.stringify(input)
+    });
+  },
+  locateReactSource(projectId: string, source: string) {
+    return request<ReactSourceLocation | null>(`/api/projects/${projectId}/react-preview/source`, {
+      method: "POST",
+      body: JSON.stringify({ source })
     });
   }
 };

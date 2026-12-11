@@ -24,8 +24,10 @@ ENV NODE_ENV=production \
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates \
+    chromium \
     git \
     latexmk \
+    pandoc \
     texlive-fonts-recommended \
     texlive-latex-base \
     texlive-latex-recommended \

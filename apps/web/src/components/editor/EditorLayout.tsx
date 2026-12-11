@@ -2,10 +2,12 @@ import type { CompileDiagnostic, CompileJob, ProjectFile, ProjectFileWithContent
 import type { LayoutMode, SaveState } from "../../types/editor";
 import { cn } from "../../lib/utils";
 import { PdfPreviewPane } from "./PdfPreviewPane";
+import { ReactPreviewPane } from "./ReactPreviewPane";
 import { SourceEditorPane } from "./SourceEditorPane";
 
 export function EditorLayout({
   layout,
+  projectEngine,
   projectId,
   activeFile,
   files,
@@ -25,6 +27,7 @@ export function EditorLayout({
   onDiagnosticSelected
 }: {
   layout: LayoutMode;
+  projectEngine: "latex" | "react";
   projectId: string;
   activeFile: ProjectFileWithContent | null;
   files: ProjectFile[];
@@ -67,11 +70,21 @@ export function EditorLayout({
           onCloseTab={onCloseTab}
         />
       )}
-      {layout !== "editor" && (
+      {layout !== "editor" && projectEngine === "latex" && (
         <PdfPreviewPane
           projectId={projectId}
           compileJob={compileJob}
           pdfNonce={pdfNonce}
+          onReload={onPdfReload}
+          onSourceLocated={onPdfSourceLocated}
+          onDiagnosticSelected={onDiagnosticSelected}
+        />
+      )}
+      {layout !== "editor" && projectEngine === "react" && (
+        <ReactPreviewPane
+          projectId={projectId}
+          compileJob={compileJob}
+          previewNonce={pdfNonce}
           onReload={onPdfReload}
           onSourceLocated={onPdfSourceLocated}
           onDiagnosticSelected={onDiagnosticSelected}

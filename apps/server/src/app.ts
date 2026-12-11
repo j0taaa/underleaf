@@ -6,11 +6,12 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { nanoid } from "nanoid";
 import { createAuth, type UnderleafAuth } from "./auth.js";
 import { type ServerConfig } from "./config.js";
-import { type CompileDiagnosticRow, type CompileEngine, type CompileJobRow, type FileRow, type FolderRow, type ProjectRow, type UnderleafDb } from "./db.js";
+import { type CompileDiagnosticRow, type CompileEngine, type CompileJobRow, type FileRow, type FolderRow, type ProjectEngine, type ProjectKind, type ProjectRow, type UnderleafDb } from "./db.js";
 import { ensureParentDir, normalizeProjectPath, projectFilePath, projectRoot } from "./paths.js";
 import { resolveTemplate, templates } from "./templates.js";
 
@@ -23,6 +24,7 @@ type RenamePathBody = { path?: string };
 type GitCommitBody = { message?: string };
 type ProjectSearchQuery = { q?: string };
 type PdfSourceBody = { page?: number; x?: number; y?: number; text?: string };
+type ReactSourceBody = { source?: string };
 type CreateSnapshotBody = { label?: string };
 type ProjectSearchResult = {
   fileId: string;
@@ -63,7 +65,33 @@ type SnapshotManifest = {
   createdAt: string;
   files: Array<{ path: string; size: number }>;
 };
+type OfficeExportFormat = {
+  extension: "docx" | "pptx";
+  kind: ProjectKind;
+  mimeType: string;
+  label: string;
+  pandocArgs: string[];
+};
 type AuthenticatedRequest = FastifyRequest & { userId?: string };
+
+const officeExportFormats: Record<"docx" | "pptx", OfficeExportFormat> = {
+  docx: {
+    extension: "docx",
+    kind: "document",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    label: "Word document",
+    pandocArgs: []
+  },
+  pptx: {
+    extension: "pptx",
+    kind: "presentation",
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    label: "PowerPoint presentation",
+    pandocArgs: ["-t", "pptx"]
+  }
+};
+
+const reactPreviewDirName = ".underleaf-build/react";
 
 export function buildApp(db: UnderleafDb, config: ServerConfig, auth: UnderleafAuth = createAuth(config)): FastifyInstance {
   const app = Fastify({ logger: true });
@@ -128,7 +156,9 @@ export function buildApp(db: UnderleafDb, config: ServerConfig, auth: UnderleafA
       id: nanoid(),
       ownerId: requireUserId(request),
       name: request.body.name?.trim() || "Untitled Project",
-      rootFilePath: templateRootFile(Object.keys(template.files)),
+      kind: template.kind,
+      engine: template.engine,
+      rootFilePath: templateRootFile(template.engine, Object.keys(template.files)),
       compileEngine: "pdflatex" as const,
       autoCompile: false,
       createdAt: now,
@@ -193,7 +223,7 @@ export function buildApp(db: UnderleafDb, config: ServerConfig, auth: UnderleafA
       if (request.body.rootFilePath === null) {
         db.updateProjectRootFile(request.params.projectId, null, new Date().toISOString());
       } else {
-        const rootFilePath = validateRootFilePath(db, request.params.projectId, request.body.rootFilePath);
+        const rootFilePath = validateRootFilePath(db, project, request.body.rootFilePath);
         if (!rootFilePath.ok) return reply.code(rootFilePath.statusCode).send({ message: rootFilePath.message });
         db.updateProjectRootFile(request.params.projectId, rootFilePath.path, new Date().toISOString());
       }
@@ -234,6 +264,20 @@ export function buildApp(db: UnderleafDb, config: ServerConfig, auth: UnderleafA
     } finally {
       await fs.rm(sourceDir, { recursive: true, force: true });
     }
+  });
+
+  app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/export/docx", async (request, reply) => {
+    const project = getOwnedProject(db, request, reply);
+    if (!project) return reply.code(404).send({ message: "Project not found" });
+
+    return sendOfficeExport(reply, db, config, project, officeExportFormats.docx);
+  });
+
+  app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/export/pptx", async (request, reply) => {
+    const project = getOwnedProject(db, request, reply);
+    if (!project) return reply.code(404).send({ message: "Project not found" });
+
+    return sendOfficeExport(reply, db, config, project, officeExportFormats.pptx);
   });
 
   app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/files", async (request, reply) => {
@@ -557,6 +601,33 @@ export function buildApp(db: UnderleafDb, config: ServerConfig, auth: UnderleafA
     return reply.type("application/pdf").send(await fs.readFile(absolutePdf));
   });
 
+  app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/react-preview", async (request, reply) => {
+    const project = getOwnedProject(db, request, reply);
+    if (!project) return reply.code(404).send({ message: "Project not found" });
+    if (project.engine !== "react") return reply.code(400).send({ message: "React preview is only available for React projects" });
+
+    const latest = db.latestCompileJob(request.params.projectId);
+    if (latest?.status !== "success") return reply.code(404).send({ message: "React preview not found" });
+
+    const htmlPath = path.join(reactPreviewDir(config, request.params.projectId), "index.html");
+    if (!(await fs.stat(htmlPath).then((stat) => stat.isFile()).catch(() => false))) return reply.code(404).send({ message: "React preview not found" });
+    return reply.type("text/html; charset=utf-8").send(await fs.readFile(htmlPath, "utf8"));
+  });
+
+  app.get<{ Params: { projectId: string; "*": string } }>("/api/projects/:projectId/react-preview/assets/*", async (request, reply) => {
+    const project = getOwnedProject(db, request, reply);
+    if (!project) return reply.code(404).send({ message: "Project not found" });
+    if (project.engine !== "react") return reply.code(400).send({ message: "React preview is only available for React projects" });
+
+    const assetPath = normalizeProjectPath(request.params["*"] ?? "");
+    const assetsRoot = path.resolve(reactPreviewDir(config, request.params.projectId), "assets");
+    const absoluteAsset = path.resolve(assetsRoot, assetPath);
+    if (absoluteAsset !== assetsRoot && !absoluteAsset.startsWith(`${assetsRoot}${path.sep}`)) return reply.code(403).send({ message: "Asset path is outside preview" });
+    if (!(await fs.stat(absoluteAsset).then((stat) => stat.isFile()).catch(() => false))) return reply.code(404).send({ message: "Asset not found" });
+
+    return reply.type(mimeTypeForPath(absoluteAsset)).send(await fs.readFile(absoluteAsset));
+  });
+
   app.post<{ Params: { projectId: string }; Body: PdfSourceBody }>("/api/projects/:projectId/pdf/source", async (request, reply) => {
     if (!getOwnedProject(db, request, reply)) return reply.code(404).send({ message: "Project not found" });
     const latest = db.latestCompileJob(request.params.projectId);
@@ -578,6 +649,15 @@ export function buildApp(db: UnderleafDb, config: ServerConfig, auth: UnderleafA
 
     const textLocation = await locateSourceByText(db, request.params.projectId, root, request.body.text ?? "");
     return textLocation;
+  });
+
+  app.post<{ Params: { projectId: string }; Body: ReactSourceBody }>("/api/projects/:projectId/react-preview/source", async (request, reply) => {
+    const project = getOwnedProject(db, request, reply);
+    if (!project) return reply.code(404).send({ message: "Project not found" });
+    if (project.engine !== "react") return reply.code(400).send({ message: "React source lookup is only available for React projects" });
+
+    const location = locateReactSource(db, project.id, request.body.source ?? "");
+    return location;
   });
 
   if (config.staticDir) {
@@ -607,6 +687,54 @@ function getOwnedProject(
   return db.getProject(request.params.projectId, requireUserId(request));
 }
 
+async function sendOfficeExport(reply: FastifyReply, db: UnderleafDb, config: ServerConfig, project: ProjectRow, format: OfficeExportFormat) {
+  if (project.engine !== "latex") {
+    return reply.code(400).send({ message: `${format.label} export is only available for LaTeX projects` });
+  }
+  if (project.kind !== format.kind) {
+    return reply.code(400).send({ message: `${format.label} export is only available for ${format.kind} projects` });
+  }
+
+  try {
+    const exported = await exportProjectWithPandoc(db, config, project, format);
+    return reply
+      .type(format.mimeType)
+      .header("Content-Disposition", `attachment; filename="${sanitizeDownloadName(project.name || "project")}.${format.extension}"`)
+      .send(exported);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : `Unable to export ${format.label}`;
+    const statusCode = message.startsWith("No LaTeX root document") ? 400 : 500;
+    return reply.code(statusCode).send({ message });
+  }
+}
+
+async function exportProjectWithPandoc(db: UnderleafDb, config: ServerConfig, project: ProjectRow, format: OfficeExportFormat): Promise<Buffer> {
+  const root = projectRoot(config.dataDir, project.id);
+  const rootFilePath = resolveCompileRootFile(db, project.id);
+  if (!rootFilePath) throw new Error("No LaTeX root document found. Choose a .tex root file in project settings.");
+
+  const exportDir = await fs.mkdtemp(path.join(os.tmpdir(), `underleaf-${format.extension}-`));
+  const outputPath = path.join(exportDir, `${sanitizeDownloadName(project.name || "project")}.${format.extension}`);
+  try {
+    const result = await spawnCommand(
+      config.pandocBin,
+      [rootFilePath, "--resource-path", root, ...format.pandocArgs, "-o", outputPath],
+      root
+    );
+    if (result.code !== 0) {
+      throw new Error((result.stderr || result.stdout || `pandoc exited with code ${result.code}`).trim());
+    }
+    return await fs.readFile(outputPath);
+  } catch (error) {
+    if (isMissingCommandError(error)) {
+      throw new Error("Pandoc was not found. Install pandoc or set PANDOC_BIN to enable Office exports.");
+    }
+    throw error;
+  } finally {
+    await fs.rm(exportDir, { recursive: true, force: true });
+  }
+}
+
 async function runCompile(db: UnderleafDb, config: ServerConfig, projectId: string): Promise<CompileJobRow> {
   const now = new Date().toISOString();
   const root = projectRoot(config.dataDir, projectId);
@@ -629,20 +757,32 @@ async function runCompile(db: UnderleafDb, config: ServerConfig, projectId: stri
   const rootFilePath = resolveCompileRootFile(db, projectId);
 
   try {
-    if (!rootFilePath) throw new Error("No LaTeX root document found. Choose a .tex root file in project settings.");
-    const result = await spawnCompiler(config, root, rootFilePath, project?.compileEngine ?? "pdflatex");
-    const pdfPath = path.join(root, replaceTexExtension(rootFilePath, ".pdf"));
-    const hasPdf = await fs.stat(pdfPath).then((stat) => stat.isFile()).catch(() => false);
+    if (!project) throw new Error("Project not found");
+    if (!rootFilePath) throw new Error(project.engine === "react" ? "No React root document found. Choose a .tsx or .jsx root file in project settings." : "No LaTeX root document found. Choose a .tex root file in project settings.");
 
-    job.status = result.code === 0 && hasPdf ? "success" : "error";
-    job.stdout = result.stdout;
-    job.stderr = result.stderr;
-    job.pdfPath = job.status === "success" ? pdfPath : null;
+    if (project.engine === "react") {
+      const result = await renderReactProject(config, project, rootFilePath);
+      job.status = result.code === 0 && result.pdfPath ? "success" : "error";
+      job.stdout = result.stdout;
+      job.stderr = result.stderr;
+      job.pdfPath = job.status === "success" ? result.pdfPath : null;
+    } else {
+      const result = await spawnCompiler(config, root, rootFilePath, project.compileEngine);
+      const pdfPath = path.join(root, replaceTexExtension(rootFilePath, ".pdf"));
+      const hasPdf = await fs.stat(pdfPath).then((stat) => stat.isFile()).catch(() => false);
+
+      job.status = result.code === 0 && hasPdf ? "success" : "error";
+      job.stdout = result.stdout;
+      job.stderr = result.stderr;
+      job.pdfPath = job.status === "success" ? pdfPath : null;
+    }
   } catch (error) {
     job.status = "error";
     job.stderr = error instanceof Error ? error.message : String(error);
   } finally {
-    job.diagnostics = parseCompileDiagnostics(`${job.stdout}\n${job.stderr}`, db.listFiles(projectId), rootFilePath);
+    job.diagnostics = project?.engine === "react"
+      ? parseReactDiagnostics(`${job.stdout}\n${job.stderr}`, db.listFiles(projectId))
+      : parseCompileDiagnostics(`${job.stdout}\n${job.stderr}`, db.listFiles(projectId), rootFilePath);
     job.durationMs = Date.now() - startedAt;
     job.updatedAt = new Date().toISOString();
     db.updateCompileJob(job);
@@ -653,7 +793,7 @@ async function runCompile(db: UnderleafDb, config: ServerConfig, projectId: stri
 
 function validateRootFilePath(
   db: UnderleafDb,
-  projectId: string,
+  project: ProjectRow,
   rawPath: string | undefined
 ): { ok: true; path: string } | { ok: false; statusCode: 400 | 404; message: string } {
   let safePath: string;
@@ -663,11 +803,11 @@ function validateRootFilePath(
     return { ok: false, statusCode: 400, message: "Invalid root document path" };
   }
 
-  if (!safePath.toLowerCase().endsWith(".tex")) {
-    return { ok: false, statusCode: 400, message: "Root document must be a .tex file" };
+  if (!isRootFileForEngine(project.engine, safePath)) {
+    return { ok: false, statusCode: 400, message: project.engine === "react" ? "Root document must be a .tsx or .jsx file" : "Root document must be a .tex file" };
   }
 
-  if (!db.getFileByPath(projectId, safePath)) {
+  if (!db.getFileByPath(project.id, safePath)) {
     return { ok: false, statusCode: 404, message: "Root document file was not found" };
   }
 
@@ -684,24 +824,213 @@ function resolveCompileRootFile(db: UnderleafDb, projectId: string): string | nu
   if (!project) return null;
 
   if (project.rootFilePath) {
-    return db.getFileByPath(projectId, project.rootFilePath) ? project.rootFilePath : null;
+    return db.getFileByPath(projectId, project.rootFilePath) && isRootFileForEngine(project.engine, project.rootFilePath) ? project.rootFilePath : null;
   }
 
-  return detectRootFilePath(db.listFiles(projectId));
+  return detectRootFilePath(project.engine, db.listFiles(projectId));
 }
 
-function detectRootFilePath(files: FileRow[]): string | null {
-  const texFiles = files.filter((file) => file.path.toLowerCase().endsWith(".tex")).sort(compareOutlineFiles);
-  return texFiles.find((file) => file.path === "main.tex")?.path ?? texFiles[0]?.path ?? null;
+function detectRootFilePath(engine: ProjectEngine, files: FileRow[]): string | null {
+  const rootFiles = files.filter((file) => isRootFileForEngine(engine, file.path)).sort(compareOutlineFiles);
+  const preferred = engine === "react" ? ["main.tsx", "index.tsx", "main.jsx", "index.jsx"] : ["main.tex"];
+  return preferred.map((filePath) => rootFiles.find((file) => file.path === filePath)?.path).find(Boolean) ?? rootFiles[0]?.path ?? null;
 }
 
-function templateRootFile(templatePaths: string[]): string | null {
+function templateRootFile(engine: ProjectEngine, templatePaths: string[]): string | null {
   const files = templatePaths.map((templatePath) => ({ path: normalizeProjectPath(templatePath) }) as FileRow);
-  return detectRootFilePath(files);
+  return detectRootFilePath(engine, files);
+}
+
+function isRootFileForEngine(engine: ProjectEngine, filePath: string): boolean {
+  const lowerPath = filePath.toLowerCase();
+  return engine === "react" ? lowerPath.endsWith(".tsx") || lowerPath.endsWith(".jsx") : lowerPath.endsWith(".tex");
 }
 
 function replaceTexExtension(filePath: string, extension: string): string {
   return filePath.replace(/\.tex$/i, extension);
+}
+
+async function renderReactProject(config: ServerConfig, project: ProjectRow, rootFilePath: string): Promise<{ code: number; stdout: string; stderr: string; pdfPath: string | null }> {
+  const projectDir = projectRoot(config.dataDir, project.id);
+  const buildRoot = await fs.mkdtemp(path.join(os.tmpdir(), "underleaf-react-"));
+  const sourceDir = path.join(buildRoot, "source");
+  const distDir = path.join(buildRoot, "dist");
+  const previewDir = reactPreviewDir(config, project.id);
+  const pdfPath = path.join(previewDir, "preview.pdf");
+  const tempPdfPath = path.join(buildRoot, "preview.pdf");
+
+  try {
+    await fs.chmod(buildRoot, 0o755);
+    await fs.mkdir(sourceDir, { recursive: true });
+    await copyProjectFilesToSource(projectDir, sourceDir);
+    await writeReactBuildWorkspace(buildRoot, project, rootFilePath);
+
+    const viteResult = await spawnCommand(config.viteBin, ["build", "--config", path.join(buildRoot, "vite.config.mjs"), "--mode", "development"], buildRoot, {
+      NODE_ENV: "development"
+    });
+    if (viteResult.code !== 0) return { code: viteResult.code ?? 1, stdout: viteResult.stdout, stderr: viteResult.stderr, pdfPath: null };
+
+    await fs.rm(previewDir, { recursive: true, force: true });
+    await fs.mkdir(path.dirname(previewDir), { recursive: true });
+    await fs.cp(distDir, previewDir, { recursive: true });
+
+    const printResult = await spawnCommand(config.chromiumBin, [
+      "--headless",
+      "--disable-gpu",
+      "--no-sandbox",
+      `--print-to-pdf=${tempPdfPath}`,
+      pathToFileURL(path.join(previewDir, "index.html")).toString()
+    ], projectDir);
+    if (printResult.code !== 0) {
+      return {
+        code: printResult.code ?? 1,
+        stdout: [viteResult.stdout, printResult.stdout].filter(Boolean).join("\n"),
+        stderr: [viteResult.stderr, printResult.stderr].filter(Boolean).join("\n"),
+        pdfPath: null
+      };
+    }
+
+    const hasPdf = await fs.stat(tempPdfPath).then((stat) => stat.isFile()).catch(() => false);
+    if (hasPdf) await fs.copyFile(tempPdfPath, pdfPath);
+    return {
+      code: hasPdf ? 0 : 1,
+      stdout: [viteResult.stdout, printResult.stdout].filter(Boolean).join("\n"),
+      stderr: [viteResult.stderr, printResult.stderr, hasPdf ? "" : "Chromium did not write a PDF"].filter(Boolean).join("\n"),
+      pdfPath: hasPdf ? pdfPath : null
+    };
+  } catch (error) {
+    if (isMissingCommandError(error)) {
+      const bin = error instanceof Error && "path" in error && typeof error.path === "string" ? error.path : "renderer";
+      return { code: 1, stdout: "", stderr: `${bin} was not found. Install Vite/Chromium or set VITE_BIN/CHROMIUM_BIN.`, pdfPath: null };
+    }
+    return { code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error), pdfPath: null };
+  } finally {
+    await fs.rm(buildRoot, { recursive: true, force: true });
+  }
+}
+
+async function copyProjectFilesToSource(projectDir: string, sourceDir: string): Promise<void> {
+  const entries = await fs.readdir(projectDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.name === ".git" || entry.name === ".underleaf-build") continue;
+    const source = path.join(projectDir, entry.name);
+    const target = path.join(sourceDir, entry.name);
+    if (entry.isDirectory()) {
+      await fs.cp(source, target, { recursive: true });
+    } else if (entry.isFile()) {
+      await ensureParentDir(target);
+      await fs.copyFile(source, target);
+    }
+  }
+}
+
+async function writeReactBuildWorkspace(buildRoot: string, project: ProjectRow, rootFilePath: string): Promise<void> {
+  const entryPath = normalizeProjectPath(rootFilePath);
+  const basePath = `/api/projects/${project.id}/react-preview/`;
+  await fs.writeFile(path.join(buildRoot, "index.html"), reactIndexHtml(project), "utf8");
+  await fs.writeFile(path.join(buildRoot, "underleaf-entry.tsx"), reactEntrySource(entryPath), "utf8");
+  const dependencies = {
+    react: await resolveNodeModuleFile("react/index.js"),
+    reactDomClient: await resolveNodeModuleFile("react-dom/client.js"),
+    reactJsxDevRuntime: await resolveNodeModuleFile("react/jsx-dev-runtime.js")
+  };
+  await fs.writeFile(path.join(buildRoot, "underleaf-jsx-dev-runtime.ts"), reactJsxRuntimeSource(dependencies.reactJsxDevRuntime), "utf8");
+  await fs.writeFile(path.join(buildRoot, "vite.config.mjs"), reactViteConfigSource(basePath, dependencies), "utf8");
+}
+
+function reactIndexHtml(project: ProjectRow): string {
+  return `<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${escapeHtml(project.name)}</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/underleaf-entry.tsx"></script>
+  </body>
+</html>
+`;
+}
+
+function reactEntrySource(rootFilePath: string): string {
+  return `import React from "react";
+import { createRoot } from "react-dom/client";
+import Document from "./source/${rootFilePath}";
+
+window.addEventListener("click", (event) => {
+  const target = event.target instanceof Element ? event.target.closest("[data-underleaf-source]") : null;
+  if (!target) return;
+  window.parent.postMessage({ type: "underleaf-source", source: target.getAttribute("data-underleaf-source") }, "*");
+});
+
+createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <Document />
+  </React.StrictMode>
+);
+`;
+}
+
+function reactJsxRuntimeSource(reactJsxDevRuntimePath: string): string {
+  return `import { Fragment, jsxDEV as realJsxDEV } from ${JSON.stringify(pathToFileURL(reactJsxDevRuntimePath).toString())};
+
+export { Fragment };
+
+export function jsxDEV(type, props, key, isStaticChildren, source, self) {
+  let nextProps = props;
+  if (typeof type === "string" && source?.fileName) {
+    const fileName = String(source.fileName).replaceAll("\\\\", "/");
+    const marker = "/source/";
+    const path = fileName.includes(marker) ? fileName.slice(fileName.lastIndexOf(marker) + marker.length) : fileName.split("/").pop();
+    nextProps = { ...props, "data-underleaf-source": \`\${path}:\${source.lineNumber || 1}:\${source.columnNumber || 1}\` };
+  }
+  return realJsxDEV(type, nextProps, key, isStaticChildren, source, self);
+}
+`;
+}
+
+function reactViteConfigSource(basePath: string, dependencies: { react: string; reactDomClient: string; reactJsxDevRuntime: string }): string {
+  return `import path from "node:path";
+
+export default {
+  base: ${JSON.stringify(basePath)},
+  root: process.cwd(),
+  build: {
+    outDir: "dist",
+    emptyOutDir: true
+  },
+  esbuild: {
+    jsxDev: true
+  },
+  resolve: {
+    alias: [
+      { find: "react/jsx-dev-runtime", replacement: path.resolve("underleaf-jsx-dev-runtime.ts") },
+      { find: "react-dom/client", replacement: ${JSON.stringify(dependencies.reactDomClient)} },
+      { find: "react", replacement: ${JSON.stringify(dependencies.react)} }
+    ]
+  }
+};
+`;
+}
+
+async function resolveNodeModuleFile(relativePath: string): Promise<string> {
+  const starts = [
+    process.cwd(),
+    path.dirname(fileURLToPath(import.meta.url))
+  ];
+
+  for (const start of starts) {
+    let current = path.resolve(start);
+    while (current !== path.dirname(current)) {
+      const candidate = path.join(current, "node_modules", relativePath);
+      if (await fs.stat(candidate).then((stat) => stat.isFile()).catch(() => false)) return candidate;
+      current = path.dirname(current);
+    }
+  }
+
+  throw new Error(`Unable to find node_modules/${relativePath}`);
 }
 
 async function spawnCompiler(config: ServerConfig, cwd: string, rootFilePath: string, compileEngine: CompileEngine): Promise<{ code: number | null; stdout: string; stderr: string }> {
@@ -861,6 +1190,55 @@ function parseCompileDiagnostics(output: string, files: FileRow[], rootFilePath:
   return diagnostics.slice(0, 50);
 }
 
+function parseReactDiagnostics(output: string, files: FileRow[]): CompileDiagnosticRow[] {
+  const diagnostics: CompileDiagnosticRow[] = [];
+  const knownPaths = new Set(files.map((file) => file.path));
+  const push = (item: CompileDiagnosticRow) => {
+    const key = `${item.filePath ?? ""}:${item.line ?? ""}:${item.message}`;
+    if (!diagnostics.some((existing) => `${existing.filePath ?? ""}:${existing.line ?? ""}:${existing.message}` === key)) diagnostics.push(item);
+  };
+
+  for (const line of output.replace(/\r\n/g, "\n").split("\n")) {
+    const sourceMatch = line.match(/(?:source\/)?([A-Za-z0-9_.\-\/]+\.(?:tsx|jsx|ts|js|css)):(\d+):(\d+):\s*(.+)$/);
+    if (sourceMatch) {
+      push({
+        severity: "error",
+        filePath: resolveDiagnosticFilePath(sourceMatch[1], files),
+        line: Number(sourceMatch[2]),
+        column: Number(sourceMatch[3]),
+        message: sourceMatch[4].trim(),
+        raw: line
+      });
+      continue;
+    }
+
+    const projectPath = [...knownPaths].find((filePath) => line.includes(filePath));
+    if (projectPath && /error|failed|cannot/i.test(line)) {
+      push({
+        severity: "error",
+        filePath: projectPath,
+        line: null,
+        column: null,
+        message: line.trim(),
+        raw: line
+      });
+    }
+  }
+
+  if (diagnostics.length === 0 && output.trim()) {
+    push({
+      severity: "error",
+      filePath: files.find((file) => isReactSourceFile(file.path))?.path ?? null,
+      line: null,
+      column: null,
+      message: output.trim().split("\n").find((line) => /error|failed|cannot/i.test(line))?.trim() ?? "React render failed",
+      raw: output.trim().slice(0, 1000)
+    });
+  }
+
+  return diagnostics.slice(0, 50);
+}
+
 function collectDiagnosticMessage(lines: string[], startIndex: number, firstLine: string): string {
   const parts = [firstLine.trim()];
   for (let index = startIndex + 1; index < Math.min(lines.length, startIndex + 4); index += 1) {
@@ -1004,6 +1382,8 @@ async function duplicateProject(db: UnderleafDb, config: ServerConfig, sourcePro
     id: nanoid(),
     ownerId: sourceProject.ownerId,
     name: `Copy of ${sourceProject.name}`,
+    kind: sourceProject.kind,
+    engine: sourceProject.engine,
     rootFilePath: sourceProject.rootFilePath,
     compileEngine: sourceProject.compileEngine,
     autoCompile: sourceProject.autoCompile,
@@ -1060,12 +1440,15 @@ async function importProjectArchive(db: UnderleafDb, config: ServerConfig, archi
 
     const files = await collectImportedFiles(extractRoot);
     if (files.length === 0) throw new Error("Archive does not contain any importable files");
+    const projectEngine = detectProjectEngine(files);
 
     const project: ProjectRow = {
       id: projectId,
       ownerId,
       name: requestedName?.trim() || archiveProjectName(filename),
-      rootFilePath: detectRootFilePath(files.map((file) => ({ path: file.path }) as FileRow)),
+      kind: await detectProjectKind(files, projectEngine),
+      engine: projectEngine,
+      rootFilePath: detectRootFilePath(projectEngine, files.map((file) => ({ path: file.path }) as FileRow)),
       compileEngine: "pdflatex",
       autoCompile: false,
       createdAt: now,
@@ -1161,6 +1544,29 @@ async function collectImportedFiles(extractRoot: string): Promise<Array<{ path: 
   })).filter((file, index, files) => files.findIndex((candidate) => candidate.path === file.path) === index);
 }
 
+function detectProjectEngine(files: Array<{ path: string }>): ProjectEngine {
+  return files.some((file) => isRootFileForEngine("react", file.path)) ? "react" : "latex";
+}
+
+async function detectProjectKind(files: Array<{ path: string; absolutePath: string }>, engine: ProjectEngine): Promise<ProjectKind> {
+  if (engine === "react") {
+    for (const file of files) {
+      if (!isReactSourceFile(file.path)) continue;
+      const content = await fs.readFile(file.absolutePath, "utf8").catch(() => "");
+      if (/<Slide\b|<Deck\b|function\s+Presentation\b/i.test(content)) return "presentation";
+    }
+    return "document";
+  }
+
+  for (const file of files) {
+    if (!file.path.toLowerCase().endsWith(".tex")) continue;
+    const content = await fs.readFile(file.absolutePath, "utf8").catch(() => "");
+    if (/\\documentclass(?:\[[^\]]*\])?\{beamer\}/.test(content)) return "presentation";
+  }
+
+  return "document";
+}
+
 function stripArchiveRoot(entryPath: string): string {
   return entryPath.replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
 }
@@ -1219,7 +1625,7 @@ async function restoreProjectSnapshot(db: UnderleafDb, config: ServerConfig, pro
   db.replaceProjectTree(projectId, restoredFiles, restoredFolders, now);
   const project = db.getProject(projectId);
   if (project?.rootFilePath && !restoredFiles.some((file) => file.path === project.rootFilePath)) {
-    db.updateProjectRootFile(projectId, detectRootFilePath(restoredFiles), now);
+    db.updateProjectRootFile(projectId, detectRootFilePath(project.engine, restoredFiles), now);
   }
   await removeEmptyProjectDirs(root, new Set([".underleaf-snapshots"]));
 }
@@ -1276,12 +1682,15 @@ function mimeTypeForPath(filePath: string): string {
   const types: Record<string, string> = {
     ".bib": "text/plain; charset=utf-8",
     ".cls": "text/plain; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
     ".csv": "text/csv; charset=utf-8",
     ".gif": "image/gif",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".json": "application/json; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
     ".log": "text/plain; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
     ".pdf": "application/pdf",
     ".png": "image/png",
@@ -1354,6 +1763,27 @@ async function locateSourceByText(
   return null;
 }
 
+function locateReactSource(db: UnderleafDb, projectId: string, source: string): { fileId: string; path: string; line: number; column: number; source: "react" } | null {
+  const match = source.match(/^(.+?):(\d+):(\d+)$/);
+  if (!match) return null;
+  let safePath: string;
+  try {
+    safePath = normalizeProjectPath(match[1]);
+  } catch {
+    return null;
+  }
+
+  const file = db.getFileByPath(projectId, safePath);
+  if (!file) return null;
+  return {
+    fileId: file.id,
+    path: file.path,
+    line: Math.max(1, Number(match[2]) || 1),
+    column: Math.max(1, Number(match[3]) || 1),
+    source: "react"
+  };
+}
+
 function stripLatexMarkup(line: string): string {
   return line
     .replace(/\\[A-Za-z]+\*?(?:\[[^\]]*])?\{([^{}]*)\}/g, " $1 ")
@@ -1366,6 +1796,9 @@ function normalizeSearchText(value: string): string {
 }
 
 async function buildProjectOutline(db: UnderleafDb, config: ServerConfig, projectId: string): Promise<ProjectOutlineItem[]> {
+  const project = db.getProject(projectId);
+  if (project?.engine === "react") return buildReactProjectOutline(db, config, projectId);
+
   const root = path.resolve(projectRoot(config.dataDir, projectId));
   const outline: ProjectOutlineItem[] = [];
 
@@ -1398,6 +1831,55 @@ async function buildProjectOutline(db: UnderleafDb, config: ServerConfig, projec
   }
 
   return outline.slice(0, 500);
+}
+
+async function buildReactProjectOutline(db: UnderleafDb, config: ServerConfig, projectId: string): Promise<ProjectOutlineItem[]> {
+  const root = path.resolve(projectRoot(config.dataDir, projectId));
+  const outline: ProjectOutlineItem[] = [];
+
+  for (const file of db.listFiles(projectId).sort(compareOutlineFiles)) {
+    if (!isReactSourceFile(file.path)) continue;
+    const absoluteFile = path.resolve(root, normalizeProjectPath(file.path));
+    if (!absoluteFile.startsWith(root)) continue;
+
+    const stat = await fs.stat(absoluteFile).catch(() => null);
+    if (!stat?.isFile() || stat.size > 1024 * 1024) continue;
+
+    const content = await fs.readFile(absoluteFile, "utf8").catch(() => "");
+    if (content.includes("\u0000")) continue;
+
+    const lines = content.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      for (const item of parseReactOutlineLine(lines[index])) {
+        outline.push({
+          fileId: file.id,
+          path: file.path,
+          line: index + 1,
+          column: item.column,
+          level: item.level,
+          kind: item.kind,
+          title: item.title
+        });
+      }
+    }
+  }
+
+  return outline.slice(0, 500);
+}
+
+function parseReactOutlineLine(line: string): Array<Omit<ProjectOutlineItem, "fileId" | "path" | "line">> {
+  const items: Array<Omit<ProjectOutlineItem, "fileId" | "path" | "line">> = [];
+  for (const match of line.matchAll(/<h([1-6])\b[^>]*>([^<]+)<\/h\1>/g)) {
+    if (match.index === undefined) continue;
+    const title = cleanJsxText(match[2]);
+    if (title) items.push({ column: match.index + 1, level: Number(match[1]) - 1, kind: `h${match[1]}`, title });
+  }
+  for (const match of line.matchAll(/<(?:Section|Slide)\b[^>]*\btitle=(?:"([^"]+)"|'([^']+)'|\{`([^`]+)`\})/g)) {
+    if (match.index === undefined) continue;
+    const title = cleanJsxText(match[1] ?? match[2] ?? match[3] ?? "");
+    if (title) items.push({ column: match.index + 1, level: 1, kind: "component", title });
+  }
+  return items;
 }
 
 function parseOutlineLine(line: string): Omit<ProjectOutlineItem, "fileId" | "path" | "line"> | null {
@@ -1476,6 +1958,9 @@ function compareOutlineFiles(left: FileRow, right: FileRow): number {
 }
 
 async function countProjectWords(db: UnderleafDb, config: ServerConfig, projectId: string): Promise<ProjectWordCount> {
+  const project = db.getProject(projectId);
+  if (project?.engine === "react") return countReactProjectWords(db, config, projectId);
+
   const root = path.resolve(projectRoot(config.dataDir, projectId));
   const files: ProjectWordCount["files"] = [];
 
@@ -1492,6 +1977,37 @@ async function countProjectWords(db: UnderleafDb, config: ServerConfig, projectI
     if (content.includes("\u0000")) continue;
 
     const text = latexToCountableText(content);
+    files.push({
+      fileId: file.id,
+      path: file.path,
+      words: countWords(text),
+      characters: countCharacters(text)
+    });
+  }
+
+  return {
+    words: files.reduce((sum, file) => sum + file.words, 0),
+    characters: files.reduce((sum, file) => sum + file.characters, 0),
+    files
+  };
+}
+
+async function countReactProjectWords(db: UnderleafDb, config: ServerConfig, projectId: string): Promise<ProjectWordCount> {
+  const root = path.resolve(projectRoot(config.dataDir, projectId));
+  const files: ProjectWordCount["files"] = [];
+
+  for (const file of db.listFiles(projectId).sort(compareOutlineFiles)) {
+    if (!isReactTextSourceFile(file.path)) continue;
+    const absoluteFile = path.resolve(root, normalizeProjectPath(file.path));
+    if (!absoluteFile.startsWith(root)) continue;
+
+    const stat = await fs.stat(absoluteFile).catch(() => null);
+    if (!stat?.isFile() || stat.size > 1024 * 1024) continue;
+
+    const content = await fs.readFile(absoluteFile, "utf8").catch(() => "");
+    if (content.includes("\u0000")) continue;
+
+    const text = reactToCountableText(content);
     files.push({
       fileId: file.id,
       path: file.path,
@@ -1535,6 +2051,17 @@ function countWords(text: string): number {
 
 function countCharacters(text: string): number {
   return text.replace(/\s+/g, "").length;
+}
+
+function reactToCountableText(content: string): string {
+  return content
+    .replace(/import\s+[\s\S]*?from\s+["'][^"']+["'];?/g, " ")
+    .replace(/export\s+default\s+function\s+\w+/g, " ")
+    .replace(/\{[\s\S]*?\}/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/["'`()[\],.;:=/]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 async function collectProjectSymbols(db: UnderleafDb, config: ServerConfig, projectId: string): Promise<ProjectSymbols> {
@@ -1654,6 +2181,7 @@ async function ensureProjectGitignore(root: string): Promise<void> {
   const gitignorePath = path.join(root, ".gitignore");
   const existing = await fs.readFile(gitignorePath, "utf8").catch(() => "");
   const needed = [
+    ".underleaf-build/",
     ".underleaf-snapshots/",
     "*.aux",
     "*.bbl",
@@ -1748,11 +2276,35 @@ async function searchProjectFiles(db: UnderleafDb, config: ServerConfig, project
 function isSearchableFile(filePath: string): boolean {
   const extension = path.posix.extname(filePath).toLowerCase();
   if (!extension) return true;
-  return new Set([".bib", ".cls", ".csv", ".md", ".sty", ".tex", ".txt"]).has(extension);
+  return new Set([".bib", ".cls", ".css", ".csv", ".js", ".jsx", ".json", ".md", ".sty", ".tex", ".ts", ".tsx", ".txt"]).has(extension);
 }
 
 function isLatexSourceFile(filePath: string): boolean {
   return new Set([".cls", ".sty", ".tex"]).has(path.posix.extname(filePath).toLowerCase());
+}
+
+function isReactSourceFile(filePath: string): boolean {
+  return new Set([".jsx", ".tsx"]).has(path.posix.extname(filePath).toLowerCase());
+}
+
+function isReactTextSourceFile(filePath: string): boolean {
+  return new Set([".css", ".jsx", ".js", ".md", ".tsx", ".ts", ".txt"]).has(path.posix.extname(filePath).toLowerCase());
+}
+
+function reactPreviewDir(config: ServerConfig, projectId: string): string {
+  return path.join(projectRoot(config.dataDir, projectId), reactPreviewDirName);
+}
+
+function cleanJsxText(value: string): string {
+  return value.replace(/\{.*?\}/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
 function spawnCommand(bin: string, args: string[], cwd: string, extraEnv: NodeJS.ProcessEnv = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {

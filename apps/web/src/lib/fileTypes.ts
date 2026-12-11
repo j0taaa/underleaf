@@ -7,9 +7,14 @@ const editableExtensions = new Set([
   ".cls",
   ".csv",
   ".gitignore",
+  ".css",
   ".json",
+  ".js",
+  ".jsx",
   ".log",
   ".md",
+  ".ts",
+  ".tsx",
   ".sty",
   ".tex",
   ".txt",
@@ -37,4 +42,24 @@ export function isEditableTextFile(filePath: string): boolean {
 
 export function isImageFile(filePath: string): boolean {
   return imageExtensions.has(extensionForPath(filePath));
+}
+
+export function editorLanguageForPath(filePath: string | null | undefined): string {
+  const extension = filePath ? extensionForPath(filePath) : "";
+  if (extension === ".tex" || extension === ".sty" || extension === ".cls" || extension === ".bib") return "latex";
+  if (extension === ".tsx") return "typescript";
+  if (extension === ".ts") return "typescript";
+  if (extension === ".jsx") return "javascript";
+  if (extension === ".js") return "javascript";
+  if (extension === ".css") return "css";
+  if (extension === ".json") return "json";
+  if (extension === ".md") return "markdown";
+  return "plaintext";
+}
+
+export function isCompilableSourceFile(filePath: string, engine: "latex" | "react"): boolean {
+  const extension = extensionForPath(filePath);
+  return engine === "react"
+    ? new Set([".css", ".js", ".jsx", ".ts", ".tsx"]).has(extension)
+    : extension === ".tex";
 }

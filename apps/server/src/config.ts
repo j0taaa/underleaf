@@ -1,4 +1,5 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type ServerConfig = {
   databaseUrl: string;
@@ -10,6 +11,9 @@ export type ServerConfig = {
   latexEngine: "auto" | "latexmk" | "tectonic";
   latexmkBin: string;
   tectonicBin: string;
+  pandocBin: string;
+  viteBin: string;
+  chromiumBin: string;
   port: number;
   webOrigin: string;
 };
@@ -30,6 +34,9 @@ export function getConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
     latexEngine: overrides.latexEngine ?? resolveLatexEngine(process.env.LATEX_ENGINE),
     latexmkBin: overrides.latexmkBin ?? process.env.LATEXMK_BIN ?? "latexmk",
     tectonicBin: overrides.tectonicBin ?? process.env.TECTONIC_BIN ?? "tectonic",
+    pandocBin: overrides.pandocBin ?? process.env.PANDOC_BIN ?? "pandoc",
+    viteBin: overrides.viteBin ?? process.env.VITE_BIN ?? path.resolve(fileURLToPath(new URL("../node_modules/.bin/vite", import.meta.url))),
+    chromiumBin: overrides.chromiumBin ?? process.env.CHROMIUM_BIN ?? "chromium",
     port: overrides.port ?? Number(process.env.SERVER_PORT ?? 3001),
     webOrigin
   };

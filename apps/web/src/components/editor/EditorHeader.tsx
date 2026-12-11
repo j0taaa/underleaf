@@ -1,4 +1,4 @@
-import { BarChart3, ChevronLeft, Download, GitBranch, History, LayoutPanelLeft, Maximize2, PanelRightOpen, Pencil, Play } from "lucide-react";
+import { BarChart3, ChevronLeft, Download, FileText, GitBranch, History, LayoutPanelLeft, Maximize2, PanelRightOpen, Pencil, Play, Presentation } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import { api, type CompileEngine, type CompileJob, type Project, type ProjectFile, type ProjectFileWithContent } from "../../api";
 import type { LayoutMode } from "../../types/editor";
@@ -95,10 +95,29 @@ export function EditorHeader({
           className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-border text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           href={api.projectDownloadUrl(project.id)}
           download
-          title="Download project"
+          title="Download source archive"
         >
           <Download className="h-4 w-4" />
         </a>
+        {project.engine === "latex" && project.kind === "document" ? (
+          <a
+            className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-border text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            href={api.projectWordExportUrl(project.id)}
+            download
+            title="Export Word document"
+          >
+            <FileText className="h-4 w-4" />
+          </a>
+        ) : project.engine === "latex" && project.kind === "presentation" ? (
+          <a
+            className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-border text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            href={api.projectPowerPointExportUrl(project.id)}
+            download
+            title="Export PowerPoint presentation"
+          >
+            <Presentation className="h-4 w-4" />
+          </a>
+        ) : null}
         <Button variant="outline" size="sm" title="History" onClick={onHistoryToggle}>
           <History className="h-4 w-4" />
           History
@@ -113,6 +132,7 @@ export function EditorHeader({
         </Button>
         <ProjectSettingsMenu
           rootFilePath={project.rootFilePath}
+          engine={project.engine}
           compileEngine={project.compileEngine}
           autoCompile={project.autoCompile}
           files={files}
@@ -134,7 +154,7 @@ export function EditorHeader({
         </div>
         <Button onClick={onCompile} disabled={compiling}>
           <Play className="h-4 w-4" />
-          {compiling ? "Compiling" : "Recompile"}
+          {project.engine === "react" ? (compiling ? "Rendering" : "Render") : (compiling ? "Compiling" : "Recompile")}
         </Button>
       </div>
     </header>

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "./app.js";
 import { getConfig, type ServerConfig } from "./config.js";
 import { createDb, type UnderleafDb } from "./db.js";
+import { templates } from "./templates.js";
 
 let tmpDir: string;
 let db: UnderleafDb;
@@ -78,6 +79,64 @@ async function signUpTestUser(email = `test-${randomUUID()}@example.com`) {
   return cookieHeader(response.headers["set-cookie"]);
 }
 
+async function createFakePandoc(name = "fake-pandoc.sh") {
+  const binPath = path.join(tmpDir, name);
+  await fs.writeFile(
+    binPath,
+    [
+      "#!/bin/sh",
+      "out=",
+      "previous=",
+      "for arg in \"$@\"; do",
+      "  if [ \"$previous\" = \"-o\" ]; then out=\"$arg\"; fi",
+      "  previous=\"$arg\"",
+      "done",
+      "if [ -z \"$out\" ]; then echo 'missing output path' >&2; exit 2; fi",
+      "printf 'converted %s\\n' \"$1\" > \"$out\""
+    ].join("\n"),
+    "utf8"
+  );
+  await fs.chmod(binPath, 0o755);
+  return binPath;
+}
+
+async function createFakeVite(name = "fake-vite.sh") {
+  const binPath = path.join(tmpDir, name);
+  await fs.writeFile(
+    binPath,
+    [
+      "#!/bin/sh",
+      "mkdir -p dist/assets",
+      "printf '<!doctype html><html><body><div id=\"root\">React preview</div></body></html>' > dist/index.html",
+      "printf 'console.log(\"asset\")' > dist/assets/index.js"
+    ].join("\n"),
+    "utf8"
+  );
+  await fs.chmod(binPath, 0o755);
+  return binPath;
+}
+
+async function createFakeChromium(name = "fake-chromium.sh") {
+  const binPath = path.join(tmpDir, name);
+  await fs.writeFile(
+    binPath,
+    [
+      "#!/bin/sh",
+      "for arg in \"$@\"; do",
+      "  case \"$arg\" in",
+      "    --print-to-pdf=*) out=\"${arg#--print-to-pdf=}\" ;;",
+      "  esac",
+      "done",
+      "if [ -z \"$out\" ]; then echo 'missing pdf path' >&2; exit 2; fi",
+      "mkdir -p \"$(dirname \"$out\")\"",
+      "printf 'fake pdf' > \"$out\""
+    ].join("\n"),
+    "utf8"
+  );
+  await fs.chmod(binPath, 0o755);
+  return binPath;
+}
+
 function cookieHeader(setCookie: string | string[] | number | undefined): string {
   const cookies = Array.isArray(setCookie) ? setCookie : setCookie ? [String(setCookie)] : [];
   return cookies.map((cookie) => cookie.split(";")[0]).join("; ");
@@ -109,13 +168,75 @@ describe("projects and files", () => {
     });
 
     expect(response.statusCode).toBe(201);
-    const project = response.json<{ id: string; name: string }>();
+    const project = response.json<{ id: string; name: string; kind: string }>();
     expect(project.name).toBe("Paper");
+    expect(project.kind).toBe("document");
 
     const filesResponse = await inject({ method: "GET", url: `/api/projects/${project.id}/files` });
     expect(filesResponse.json<Array<{ path: string }>>()).toEqual(
       expect.arrayContaining([expect.objectContaining({ path: "main.tex" })])
     );
+  });
+
+  it("creates projects from every configured template", async () => {
+    for (const [templateId, template] of Object.entries(templates)) {
+      const response = await inject({
+        method: "POST",
+        url: "/api/projects",
+        payload: { name: templateId, template: templateId }
+      });
+
+      expect(response.statusCode).toBe(201);
+      const project = response.json<{ id: string; kind: string; engine: string; rootFilePath: string | null }>();
+      expect(project.kind).toBe(template.kind);
+      expect(project.engine).toBe(template.engine);
+      expect(project.rootFilePath).toBe(template.engine === "react" ? "main.tsx" : "main.tex");
+    }
+  });
+
+  it("creates Beamer presentation projects from presentation templates", async () => {
+    for (const template of ["beamer", "beamer-simple", "beamer-academic", "beamer-pitch"]) {
+      const response = await inject({
+        method: "POST",
+        url: "/api/projects",
+        payload: { name: template, template }
+      });
+
+      expect(response.statusCode).toBe(201);
+      const project = response.json<{ id: string; kind: string; rootFilePath: string | null }>();
+      expect(project.kind).toBe("presentation");
+      expect(project.rootFilePath).toBe("main.tex");
+
+      const files = (await inject({ method: "GET", url: `/api/projects/${project.id}/files` })).json<Array<{ id: string; path: string }>>();
+      const mainFile = files.find((file) => file.path === "main.tex");
+      const fileResponse = await inject({ method: "GET", url: `/api/projects/${project.id}/files/${mainFile?.id}` });
+      expect(fileResponse.json<{ content: string }>().content).toMatch(/\\documentclass(?:\[[^\]]*\])?\{beamer\}/);
+    }
+  });
+
+  it("creates React document and presentation projects from React templates", async () => {
+    const cases = [
+      { template: "react-article", kind: "document" },
+      { template: "react-report", kind: "document" },
+      { template: "react-presentation", kind: "presentation" }
+    ];
+
+    for (const testCase of cases) {
+      const response = await inject({
+        method: "POST",
+        url: "/api/projects",
+        payload: { name: testCase.template, template: testCase.template }
+      });
+
+      expect(response.statusCode).toBe(201);
+      const project = response.json<{ id: string; kind: string; engine: string; rootFilePath: string | null }>();
+      expect(project.kind).toBe(testCase.kind);
+      expect(project.engine).toBe("react");
+      expect(project.rootFilePath).toBe("main.tsx");
+
+      const files = (await inject({ method: "GET", url: `/api/projects/${project.id}/files` })).json<Array<{ path: string }>>();
+      expect(files.map((file) => file.path).sort()).toEqual(["components.tsx", "main.tsx", "style.css"]);
+    }
   });
 
   it("rejects path traversal when creating files", async () => {
@@ -339,6 +460,49 @@ describe("projects and files", () => {
     const args = await fs.readFile(argsPath, "utf8");
     expect(args).toContain("-lualatex");
     expect(args).not.toContain("-pdf");
+  });
+
+  it("renders React projects to an HTML preview and PDF", async () => {
+    config.viteBin = await createFakeVite();
+    config.chromiumBin = await createFakeChromium();
+    const projectResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "React Paper", template: "react-article" } });
+    const project = projectResponse.json<{ id: string }>();
+
+    const compileResponse = await inject({ method: "POST", url: `/api/projects/${project.id}/compile` });
+    expect(compileResponse.statusCode).toBe(200);
+    expect(compileResponse.json<{ status: string; pdfPath: string | null }>()).toEqual(expect.objectContaining({ status: "success", pdfPath: expect.stringContaining(".underleaf-build/react/preview.pdf") }));
+
+    const previewResponse = await inject({ method: "GET", url: `/api/projects/${project.id}/react-preview` });
+    expect(previewResponse.statusCode).toBe(200);
+    expect(previewResponse.headers["content-type"]).toContain("text/html");
+    expect(previewResponse.body).toContain("React preview");
+
+    const assetResponse = await inject({ method: "GET", url: `/api/projects/${project.id}/react-preview/assets/index.js` });
+    expect(assetResponse.statusCode).toBe(200);
+    expect(assetResponse.body).toContain("asset");
+
+    const pdfResponse = await inject({ method: "GET", url: `/api/projects/${project.id}/pdf` });
+    expect(pdfResponse.statusCode).toBe(200);
+    expect(pdfResponse.rawPayload.toString("utf8")).toBe("fake pdf");
+  });
+
+  it("maps React preview source coordinates back to project files", async () => {
+    const projectResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "React Paper", template: "react-article" } });
+    const project = projectResponse.json<{ id: string }>();
+
+    const response = await inject({
+      method: "POST",
+      url: `/api/projects/${project.id}/react-preview/source`,
+      payload: { source: "main.tsx:7:9" }
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json<{ path: string; line: number; column: number; source: string }>()).toEqual(expect.objectContaining({
+      path: "main.tsx",
+      line: 7,
+      column: 9,
+      source: "react"
+    }));
   });
 
   it("creates parent folder metadata for nested files", async () => {
@@ -679,8 +843,9 @@ describe("projects and files", () => {
     });
 
     expect(importResponse.statusCode).toBe(201);
-    const importedProject = importResponse.json<{ id: string; name: string }>();
+    const importedProject = importResponse.json<{ id: string; name: string; kind: string }>();
     expect(importedProject.name).toBe("Imported Archive");
+    expect(importedProject.kind).toBe("document");
 
     const importedFiles = (await inject({ method: "GET", url: `/api/projects/${importedProject.id}/files` })).json<Array<{ id: string; path: string }>>();
     expect(importedFiles.map((file) => file.path).sort()).toEqual(["chapters/intro.tex", "main.tex"]);
@@ -689,8 +854,74 @@ describe("projects and files", () => {
     expect(importedMainResponse.json<{ content: string }>().content).toContain("Exported source");
   });
 
+  it("exports document projects as Word documents", async () => {
+    config.pandocBin = await createFakePandoc();
+    const projectResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "Paper Draft" } });
+    const project = projectResponse.json<{ id: string }>();
+
+    const response = await inject({ method: "GET", url: `/api/projects/${project.id}/export/docx` });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    expect(response.headers["content-disposition"]).toBe('attachment; filename="paper-draft.docx"');
+    expect(response.rawPayload.toString("utf8")).toContain("converted main.tex");
+  });
+
+  it("exports presentation projects as PowerPoint presentations", async () => {
+    config.pandocBin = await createFakePandoc();
+    const projectResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "Pitch Deck", template: "beamer-pitch" } });
+    const project = projectResponse.json<{ id: string }>();
+
+    const response = await inject({ method: "GET", url: `/api/projects/${project.id}/export/pptx` });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("application/vnd.openxmlformats-officedocument.presentationml.presentation");
+    expect(response.headers["content-disposition"]).toBe('attachment; filename="pitch-deck.pptx"');
+    expect(response.rawPayload.toString("utf8")).toContain("converted main.tex");
+  });
+
+  it("rejects Office exports for the wrong project kind", async () => {
+    config.pandocBin = await createFakePandoc();
+    const documentResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "Paper" } });
+    const documentProject = documentResponse.json<{ id: string }>();
+    const presentationResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "Slides", template: "beamer-simple" } });
+    const presentationProject = presentationResponse.json<{ id: string }>();
+
+    const pptxResponse = await inject({ method: "GET", url: `/api/projects/${documentProject.id}/export/pptx` });
+    const docxResponse = await inject({ method: "GET", url: `/api/projects/${presentationProject.id}/export/docx` });
+
+    expect(pptxResponse.statusCode).toBe(400);
+    expect(pptxResponse.json<{ message: string }>().message).toBe("PowerPoint presentation export is only available for presentation projects");
+    expect(docxResponse.statusCode).toBe(400);
+    expect(docxResponse.json<{ message: string }>().message).toBe("Word document export is only available for document projects");
+  });
+
+  it("marks imported Beamer archives as presentations", async () => {
+    const projectResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "Slides", template: "beamer-simple" } });
+    const project = projectResponse.json<{ id: string }>();
+    const downloadResponse = await inject({ method: "GET", url: `/api/projects/${project.id}/download` });
+    expect(downloadResponse.statusCode).toBe(200);
+
+    const boundary = "underleaf-beamer-import-boundary";
+    const importBody = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="slides.tar.gz"\r\nContent-Type: application/gzip\r\n\r\n`),
+      downloadResponse.rawPayload,
+      Buffer.from(`\r\n--${boundary}--\r\n`)
+    ]);
+
+    const importResponse = await inject({
+      method: "POST",
+      url: "/api/projects/import?name=Imported%20Slides",
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+      payload: importBody
+    });
+
+    expect(importResponse.statusCode).toBe(201);
+    expect(importResponse.json<{ kind: string }>().kind).toBe("presentation");
+  });
+
   it("duplicates a project with source files, folders, and root document settings", async () => {
-    const projectResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "Original Paper" } });
+    const projectResponse = await inject({ method: "POST", url: "/api/projects", payload: { name: "Original Paper", template: "beamer-academic" } });
     const project = projectResponse.json<{ id: string }>();
     const files = (await inject({ method: "GET", url: `/api/projects/${project.id}/files` })).json<Array<{ id: string; path: string }>>();
     const mainFile = files.find((file) => file.path === "main.tex");
@@ -699,7 +930,7 @@ describe("projects and files", () => {
     await inject({
       method: "PUT",
       url: `/api/projects/${project.id}/files/${mainFile?.id}/content`,
-      payload: { content: "\\documentclass{article}\n\\begin{document}\nOriginal text\n\\end{document}" }
+      payload: { content: "\\documentclass{beamer}\n\\begin{document}\n\\begin{frame}{Original}Original text\\end{frame}\n\\end{document}" }
     });
     const chapterResponse = await inject({
       method: "POST",
@@ -720,9 +951,10 @@ describe("projects and files", () => {
 
     const duplicateResponse = await inject({ method: "POST", url: `/api/projects/${project.id}/duplicate` });
     expect(duplicateResponse.statusCode).toBe(201);
-    const duplicateProject = duplicateResponse.json<{ id: string; name: string; rootFilePath: string | null; compileEngine: string; autoCompile: boolean }>();
+    const duplicateProject = duplicateResponse.json<{ id: string; name: string; kind: string; rootFilePath: string | null; compileEngine: string; autoCompile: boolean }>();
     expect(duplicateProject.id).not.toBe(project.id);
     expect(duplicateProject.name).toBe("Copy of Original Paper");
+    expect(duplicateProject.kind).toBe("presentation");
     expect(duplicateProject.rootFilePath).toBe("chapters/intro.tex");
     expect(duplicateProject.compileEngine).toBe("xelatex");
     expect(duplicateProject.autoCompile).toBe(true);

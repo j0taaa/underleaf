@@ -8,7 +8,7 @@ import { FileSidebar } from "../components/editor/FileSidebar";
 import { HistoryPanel } from "../components/editor/HistoryPanel";
 import { SourceControlPanel } from "../components/editor/SourceControlPanel";
 import { WordCountPanel } from "../components/editor/WordCountPanel";
-import { isEditableTextFile } from "../lib/fileTypes";
+import { isCompilableSourceFile, isEditableTextFile } from "../lib/fileTypes";
 import { cn } from "../lib/utils";
 import type { LayoutMode, SaveState } from "../types/editor";
 
@@ -211,7 +211,7 @@ export function ProjectEditorPage() {
       setActiveFile(saved);
       setSaveState("saved");
       await Promise.all([invalidateGitStatus(), invalidateOutline(), invalidateWordCount(), invalidateSymbols()]);
-      if (project?.autoCompile && saved.path.toLowerCase().endsWith(".tex") && !compileMutation.isPending) {
+      if (project?.autoCompile && isCompilableSourceFile(saved.path, project.engine) && !compileMutation.isPending) {
         compileMutation.mutate();
       }
     },
@@ -651,11 +651,13 @@ export function ProjectEditorPage() {
   };
 
   const statusText = useMemo(() => {
-    if (compileMutation.isPending) return "Compiling";
-    if (compileJob?.status === "success") return `Compiled in ${compileJob.durationMs ?? 0} ms`;
+    const verb = project?.engine === "react" ? "Rendered" : "Compiled";
+    const pending = project?.engine === "react" ? "Rendering" : "Compiling";
+    if (compileMutation.isPending) return pending;
+    if (compileJob?.status === "success") return `${verb} in ${compileJob.durationMs ?? 0} ms`;
     if (compileJob?.status === "error") return "Compile error";
     return "Not compiled";
-  }, [compileJob, compileMutation.isPending]);
+  }, [compileJob, compileMutation.isPending, project?.engine]);
 
   const loadError = projectQuery.error ?? filesQuery.error ?? foldersQuery.error;
   if (loadError) {
@@ -732,6 +734,7 @@ export function ProjectEditorPage() {
           onDeleteFolder={(folder) => void deleteFolder(folder)}
           onUploadItems={(dataTransfer, parentPath) => void uploadDroppedItems(dataTransfer, parentPath)}
           searchQuery={searchQuery}
+          defaultFileName={project.engine === "react" ? "untitled.tsx" : "untitled.tex"}
           searchResults={searchResults}
           searching={projectSearchQuery.isFetching}
           outlineItems={outlineItems}
@@ -742,6 +745,7 @@ export function ProjectEditorPage() {
         />
         <EditorLayout
           layout={layout}
+          projectEngine={project.engine}
           projectId={projectId}
           activeFile={activeFile}
           files={files}

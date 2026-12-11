@@ -41,6 +41,7 @@ export function FileSidebar({
   onDeleteFolder,
   onUploadItems,
   searchQuery,
+  defaultFileName = "untitled.tex",
   searchResults,
   searching,
   outlineItems,
@@ -61,6 +62,7 @@ export function FileSidebar({
   onDeleteFolder: (folder: ProjectFolder) => void;
   onUploadItems: (dataTransfer: DataTransfer, parentPath: string) => void;
   searchQuery: string;
+  defaultFileName?: string;
   searchResults: ProjectSearchResult[];
   searching: boolean;
   outlineItems: ProjectOutlineItem[];
@@ -80,7 +82,7 @@ export function FileSidebar({
 
   const startDraft = (kind: "file" | "folder", parentPath = "") => {
     setDraft({ kind, parentPath });
-    setDraftName(kind === "file" ? "untitled.tex" : "new-folder");
+    setDraftName(kind === "file" ? defaultFileName : "new-folder");
     if (parentPath) setOpenFolders((current) => new Set(current).add(parentPath));
   };
 
